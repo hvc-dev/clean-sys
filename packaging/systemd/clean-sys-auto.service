@@ -1,0 +1,9 @@
+[Unit]
+Description=clean-sys Automated Tier-1 Safe Cleanup & Disk Monitor
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/clean-sys auto-run
+Nice=10
+IOSchedulingClass=idle

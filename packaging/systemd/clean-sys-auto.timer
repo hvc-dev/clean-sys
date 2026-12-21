@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic clean-sys safe cleanup & disk threshold check (weekly)
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
