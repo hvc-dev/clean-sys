@@ -246,3 +246,41 @@ fn enforces_risk_tier_ceiling() {
             .is_ok()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn blocks_symlink_ancestor_escaping_to_protected_dirs() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("temp home");
+    let home = tmp.path();
+    let docs = home.join("Documents");
+    let cache = home.join(".cache");
+    let downloads = home.join("Downloads");
+    fs::create_dir_all(&docs).expect("mkdir docs");
+    fs::create_dir_all(&cache).expect("mkdir cache");
+    fs::create_dir_all(&downloads).expect("mkdir downloads");
+    fs::write(docs.join("secret.txt"), b"top-secret").expect("write secret");
+
+    // Symlink ~/.cache/thumbnails -> ~/Documents must be blocked by ancestor resolution
+    let thumb_link = cache.join("thumbnails");
+    symlink(&docs, &thumb_link).expect("symlink thumbnails");
+
+    let guard = default_guard();
+    assert!(
+        guard
+            .validate_path(&thumb_link.join("secret.txt"), Some(home))
+            .is_err(),
+        "symlink ancestor pointing to protected ~/Documents must be blocked"
+    );
+
+    // A broken symlink leaf inside ~/Downloads (pointing to /etc/passwd) is safe to unlink itself
+    let broken_link = downloads.join("broken-link");
+    symlink("/etc/passwd", &broken_link).expect("broken symlink");
+    assert!(
+        guard.validate_path(&broken_link, Some(home)).is_ok(),
+        "broken symlink leaf in safe parent dir should remain removable"
+    );
+}

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use crate::config::AppConfig;
 use crate::error::CleanError;
 use crate::executor::current_process_euid;
-use crate::fs_utils::{is_older_than, path_size_bytes};
+use crate::fs_utils::{is_tree_older_than, path_size_bytes};
 use crate::types::{CleanAction, CleanContext, CleanItem, CleanerModule, RiskTier, ScanSummary};
 
 /// Prefixes in `/tmp` belonging to active desktop/IPC/system sessions that must never be touched.
@@ -40,7 +40,7 @@ impl TempCleaner {
     pub fn new() -> Self {
         Self {
             tmp_dir: PathBuf::from("/tmp"),
-            current_uid: current_process_euid(),
+            current_uid: effective_target_uid(),
             now: None,
         }
     }
@@ -127,15 +127,14 @@ impl CleanerModule for TempCleaner {
                 continue;
             }
 
-            // Only clean files owned by the current user (unless explicitly running as root).
-            if !ctx.is_root
-                && let Some(uid) = self.current_uid
+            // Only clean files owned by the target user, even when running elevated (e.g. via sudo).
+            if let Some(uid) = self.current_uid
                 && meta.uid() != uid
             {
                 continue;
             }
 
-            if !is_older_than(&path, max_age, now) {
+            if !is_tree_older_than(&path, max_age, now) {
                 continue;
             }
 
@@ -166,4 +165,18 @@ fn should_skip_temp_name(name: &str) -> bool {
     SKIPPED_TEMP_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+fn effective_target_uid() -> Option<u32> {
+    let euid = current_process_euid()?;
+    if euid == 0 {
+        for var in ["SUDO_UID", "PKEXEC_UID"] {
+            if let Ok(val) = std::env::var(var)
+                && let Ok(uid) = val.trim().parse::<u32>()
+            {
+                return Some(uid);
+            }
+        }
+    }
+    Some(euid)
 }

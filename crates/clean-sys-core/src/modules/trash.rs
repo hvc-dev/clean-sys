@@ -6,7 +6,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 
 use crate::config::AppConfig;
 use crate::error::CleanError;
-use crate::fs_utils::{is_older_than, path_size_bytes};
+use crate::fs_utils::{is_older_than_mtime_and_ctime, path_size_bytes};
 use crate::types::{CleanAction, CleanContext, CleanItem, CleanerModule, RiskTier, ScanSummary};
 
 /// Cleans expired entries from FreeDesktop Trash (`~/.local/share/Trash`).
@@ -92,9 +92,9 @@ impl CleanerModule for TrashCleaner {
 
             let is_expired = if trashinfo_path.is_file() {
                 is_trashinfo_expired(&trashinfo_path, max_age, now)
-                    .unwrap_or_else(|| is_older_than(&file_path, max_age, now))
+                    .unwrap_or_else(|| is_older_than_mtime_and_ctime(&file_path, max_age, now))
             } else {
-                is_older_than(&file_path, max_age, now)
+                is_older_than_mtime_and_ctime(&file_path, max_age, now)
             };
 
             if !is_expired {

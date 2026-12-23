@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use chrono::{Local, Utc};
 use clean_sys_core::{
-    AppConfig, CleanAction, CleanContext, CleanItem, CleanOrchestrator, CleanReport, HistoryEntry,
-    NotificationUrgency, RiskTier, SafetyGuard, SystemCommandRunner, append_entry,
-    check_disk_thresholds, current_process_is_root, default_history_path, default_home_dir,
-    default_modules, default_systemd_user_dir, disable_schedule, enable_schedule, format_bytes,
-    get_primary_disk_usage, read_entries, schedule_status, send_notification,
+    AppConfig, BATCH_RESULT_PREFIX, BatchCommandResult, CleanAction, CleanContext, CleanItem,
+    CleanOrchestrator, CleanReport, CommandRunner, HistoryEntry, NotificationUrgency,
+    PrivilegedCommand, RiskTier, SafetyGuard, SystemCommandRunner, append_entry,
+    check_disk_thresholds, config::WhitelistConfig, current_process_is_root, default_history_path,
+    default_home_dir, default_modules, default_systemd_user_dir, disable_schedule, enable_schedule,
+    format_bytes, get_primary_disk_usage, read_entries, schedule_status, send_notification,
 };
 use tracing::warn;
 
@@ -28,7 +29,10 @@ impl CliRuntime {
     pub fn load(config_path: Option<PathBuf>) -> Result<Self> {
         let (_path, config) = load_config(config_path)?;
         let safety = SafetyGuard::from_whitelist(&config.whitelist)?;
-        let runner = SystemCommandRunner;
+        let runner = match std::env::current_exe() {
+            Ok(exe) => SystemCommandRunner::with_batch_helper(exe),
+            Err(_) => SystemCommandRunner::default(),
+        };
         let home_dir = default_home_dir()?;
         let is_root = current_process_is_root();
         let orchestrator = CleanOrchestrator::new(default_modules());
@@ -304,7 +308,7 @@ pub fn run_history(limit: usize, json: bool) -> Result<()> {
 
 pub fn run_schedule(config_path: Option<PathBuf>, action: ScheduleAction) -> Result<()> {
     let unit_dir = default_systemd_user_dir()?;
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::default();
 
     match action {
         ScheduleAction::Enable {
@@ -542,4 +546,55 @@ pub fn load_config(config_path: Option<PathBuf>) -> Result<(PathBuf, AppConfig)>
     let cfg = AppConfig::load_from_path(&path)
         .with_context(|| format!("Failed to load configuration from {}", path.display()))?;
     Ok((path, cfg))
+}
+
+/// Execute a batch of `SafetyGuard`-validated privileged commands in a single elevated process.
+pub fn run_exec_batch(cmds: Vec<String>) -> Result<()> {
+    let safety = SafetyGuard::from_whitelist(&WhitelistConfig::default())?;
+    let runner = SystemCommandRunner::default();
+    let mut stdout = io::stdout().lock();
+
+    for (index, raw_cmd) in cmds.into_iter().enumerate() {
+        let result = match serde_json::from_str::<PrivilegedCommand>(&raw_cmd) {
+            Ok(cmd) => match safety.validate_command(&cmd.program, &cmd.args) {
+                Ok(()) => {
+                    let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+                    match runner.run(&cmd.program, &arg_refs) {
+                        Ok(output) => BatchCommandResult {
+                            index,
+                            ok: output.success,
+                            output: Some(output),
+                            error: None,
+                        },
+                        Err(err) => BatchCommandResult {
+                            index,
+                            ok: false,
+                            output: None,
+                            error: Some(err.to_string()),
+                        },
+                    }
+                }
+                Err(err) => BatchCommandResult {
+                    index,
+                    ok: false,
+                    output: None,
+                    error: Some(err.to_string()),
+                },
+            },
+            Err(err) => BatchCommandResult {
+                index,
+                ok: false,
+                output: None,
+                error: Some(format!("Invalid batch command payload: {err}")),
+            },
+        };
+
+        writeln!(
+            stdout,
+            "{BATCH_RESULT_PREFIX}{}",
+            serde_json::to_string(&result)?
+        )?;
+    }
+    stdout.flush()?;
+    Ok(())
 }

@@ -17,8 +17,9 @@ pub use disk::{
 };
 pub use error::CleanError;
 pub use executor::{
-    CommandOutput, CommandRunner, MockCommandRunner, SystemCommandRunner, current_process_euid,
-    current_process_is_root,
+    BATCH_RESULT_PREFIX, BatchCommandResult, CommandOutput, CommandRunner, MockCommandRunner,
+    PrivilegedCommand, SystemCommandRunner, current_process_euid, current_process_is_root,
+    parse_batch_results,
 };
 pub use history::{HistoryEntry, append_entry, default_history_path, read_entries};
 pub use modules::default_modules;

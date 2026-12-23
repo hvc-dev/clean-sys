@@ -103,6 +103,14 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+
+    /// Internal helper invoked via pkexec to execute multiple validated privileged commands under one prompt
+    #[command(name = "__exec-batch", hide = true)]
+    ExecBatch {
+        /// JSON-encoded PrivilegedCommand entries
+        #[arg(long = "cmd")]
+        cmds: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

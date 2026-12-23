@@ -163,3 +163,21 @@ fn cli_scan_and_dry_run_clean_do_not_delete_in_isolated_home() {
         .success()
         .stdout(predicate::str::contains("[]"));
 }
+
+#[test]
+fn cli_exec_batch_enforces_safety_allowlist() {
+    let disallowed = r#"{"program":"rm","args":["-rf","/"]}"#;
+    let invalid_json = "not-json";
+
+    Command::cargo_bin("clean-sys")
+        .expect("binary")
+        .args(["__exec-batch", "--cmd", disallowed, "--cmd", invalid_json])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("CLEAN_SYS_BATCH_RESULT:")
+                .and(predicate::str::contains("\"ok\":false"))
+                .and(predicate::str::contains("not in the safety allowlist"))
+                .and(predicate::str::contains("Invalid batch command payload")),
+        );
+}

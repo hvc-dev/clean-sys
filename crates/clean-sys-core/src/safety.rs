@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use glob::Pattern;
@@ -154,50 +156,74 @@ impl SafetyGuard {
         }
 
         let normalized = normalize_lexical(path);
-        let norm_str = normalized.to_string_lossy();
+        self.check_path_rules(&normalized, home_dir)?;
+
+        let resolved = resolve_ancestors_preserving_leaf(&normalized)?;
+        if resolved != normalized {
+            self.check_path_rules(&resolved, home_dir)?;
+        }
+
+        Ok(())
+    }
+
+    fn check_path_rules(
+        &self,
+        candidate: &Path,
+        home_dir: Option<&Path>,
+    ) -> Result<(), CleanError> {
+        let norm_str = candidate.to_string_lossy();
 
         for protected in PROTECTED_EXACT_PATHS {
             if norm_str == *protected {
                 return Err(CleanError::SafetyViolation(format!(
                     "Protected system path cannot be removed: {}",
-                    normalized.display()
+                    candidate.display()
                 )));
             }
         }
 
         for subtree in PROTECTED_SUBTREES {
-            if normalized.starts_with(Path::new(subtree)) {
+            if candidate.starts_with(Path::new(subtree)) {
                 return Err(CleanError::SafetyViolation(format!(
                     "Path inside protected system subtree '{}': {}",
                     subtree,
-                    normalized.display()
+                    candidate.display()
                 )));
             }
         }
 
         if let Some(home) = home_dir {
             let norm_home = normalize_lexical(home);
-            if normalized == norm_home {
-                return Err(CleanError::SafetyViolation(format!(
-                    "User home directory itself cannot be removed: {}",
-                    normalized.display()
-                )));
+            let mut home_variants = vec![norm_home.clone()];
+            if let Ok(canon_home) = fs::canonicalize(&norm_home)
+                && canon_home != norm_home
+            {
+                home_variants.push(canon_home);
             }
-            for sensitive in PROTECTED_HOME_SUBDIRS {
-                let protected_path = norm_home.join(sensitive);
-                if normalized == protected_path || normalized.starts_with(&protected_path) {
+
+            for home_variant in &home_variants {
+                if candidate == home_variant {
                     return Err(CleanError::SafetyViolation(format!(
-                        "Sensitive user directory cannot be cleaned: {}",
-                        normalized.display()
+                        "User home directory itself cannot be removed: {}",
+                        candidate.display()
                     )));
+                }
+                for sensitive in PROTECTED_HOME_SUBDIRS {
+                    let protected_path = home_variant.join(sensitive);
+                    if candidate == protected_path || candidate.starts_with(&protected_path) {
+                        return Err(CleanError::SafetyViolation(format!(
+                            "Sensitive user directory cannot be cleaned: {}",
+                            candidate.display()
+                        )));
+                    }
                 }
             }
         }
 
-        if self.is_path_whitelisted(&normalized) {
+        if self.is_path_whitelisted(candidate) {
             return Err(CleanError::SafetyViolation(format!(
                 "Path is protected by user whitelist: {}",
-                normalized.display()
+                candidate.display()
             )));
         }
 
@@ -379,4 +405,51 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Resolve symlinks on all existing ancestor directories while preserving the final path
+/// component if it is itself a symlink (so broken symlinks can still be removed safely).
+fn resolve_ancestors_preserving_leaf(path: &Path) -> Result<PathBuf, CleanError> {
+    let Some(parent) = path.parent() else {
+        return Ok(path.to_path_buf());
+    };
+    let Some(leaf) = path.file_name() else {
+        return Ok(path.to_path_buf());
+    };
+
+    let resolved_parent = resolve_deepest_existing_ancestor(parent)?;
+    Ok(resolved_parent.join(leaf))
+}
+
+fn resolve_deepest_existing_ancestor(dir: &Path) -> Result<PathBuf, CleanError> {
+    let mut missing_tail = Vec::new();
+    let mut current = dir;
+
+    loop {
+        match fs::canonicalize(current) {
+            Ok(canonical) => {
+                let mut rebuilt = canonical;
+                for component in missing_tail.into_iter().rev() {
+                    rebuilt.push(component);
+                }
+                return Ok(rebuilt);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    return Ok(dir.to_path_buf());
+                };
+                missing_tail.push(name.to_os_string());
+                match current.parent() {
+                    Some(parent) => current = parent,
+                    None => return Ok(dir.to_path_buf()),
+                }
+            }
+            Err(err) => {
+                return Err(CleanError::SafetyViolation(format!(
+                    "Unable to safely resolve ancestor path '{}': {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
 }

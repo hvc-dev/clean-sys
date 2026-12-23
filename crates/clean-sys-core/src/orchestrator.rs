@@ -4,6 +4,7 @@ use std::path::Path;
 use tracing::{debug, warn};
 
 use crate::error::CleanError;
+use crate::executor::PrivilegedCommand;
 use crate::fs_utils::path_size_bytes;
 use crate::types::{
     CleanAction, CleanContext, CleanFailure, CleanItem, CleanReport, CleanerModule, RiskTier,
@@ -101,6 +102,7 @@ impl CleanOrchestrator {
             dry_run,
             ..Default::default()
         };
+        let mut pending_privileged: Vec<(&CleanItem, PrivilegedCommand)> = Vec::new();
 
         for item in items {
             if let Err(err) = ctx
@@ -143,6 +145,23 @@ impl CleanOrchestrator {
                 continue;
             }
 
+            if !ctx.is_root
+                && let CleanAction::RunCommand {
+                    program,
+                    args,
+                    requires_root: true,
+                } = &item.action
+            {
+                pending_privileged.push((
+                    item,
+                    PrivilegedCommand {
+                        program: program.clone(),
+                        args: args.clone(),
+                    },
+                ));
+                continue;
+            }
+
             match execute_action(ctx, item) {
                 Ok(freed) => {
                     report.cleaned_items += 1;
@@ -154,6 +173,53 @@ impl CleanOrchestrator {
                         module: item.module.clone(),
                         reason: err.to_string(),
                     });
+                }
+            }
+        }
+
+        if !pending_privileged.is_empty() {
+            let commands: Vec<PrivilegedCommand> = pending_privileged
+                .iter()
+                .map(|(_, cmd)| cmd.clone())
+                .collect();
+            let batch_results = ctx.runner.run_privileged_batch(&commands, ctx.is_root);
+            let mut results_iter = batch_results.into_iter();
+
+            for (item, cmd) in pending_privileged {
+                let outcome = results_iter.next().unwrap_or_else(|| {
+                    Err(CleanError::Command {
+                        program: cmd.program.clone(),
+                        message: "Missing batch execution result".to_string(),
+                    })
+                });
+                match outcome {
+                    Ok(output) if output.success => {
+                        report.cleaned_items += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(item.size_bytes);
+                    }
+                    Ok(output) => {
+                        let reason = CleanError::Command {
+                            program: cmd.program,
+                            message: if output.stderr.trim().is_empty() {
+                                format!("exit code {}", output.status_code)
+                            } else {
+                                output.stderr.trim().to_string()
+                            },
+                        }
+                        .to_string();
+                        report.failed_items.push(CleanFailure {
+                            item_id: item.id.clone(),
+                            module: item.module.clone(),
+                            reason,
+                        });
+                    }
+                    Err(err) => {
+                        report.failed_items.push(CleanFailure {
+                            item_id: item.id.clone(),
+                            module: item.module.clone(),
+                            reason: err.to_string(),
+                        });
+                    }
                 }
             }
         }

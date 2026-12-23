@@ -161,6 +161,89 @@ fn temp_cleaner_skips_active_prefixes_and_recent_files() {
 }
 
 #[test]
+fn temp_cleaner_skips_dir_with_recent_child_and_enforces_uid_even_as_root() {
+    let tmp_dir = TempDir::new().expect("temp dir");
+    let now = SystemTime::now();
+    let future_now = now + Duration::from_secs(10 * 86_400);
+
+    // Directory itself is 10 days old relative to `future_now`, but contains a child modified 1 day ago.
+    let active_dir = tmp_dir.path().join("app-work-dir");
+    let recent_child = active_dir.join("active.lock");
+    write_bytes(&recent_child, 128);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&recent_child)
+        .expect("open child");
+    file.set_modified(future_now - Duration::from_secs(86_400))
+        .expect("set recent child mtime");
+
+    // Fully stale directory (both dir and child are 10 days old relative to `future_now`).
+    let stale_dir = tmp_dir.path().join("stale-work-dir");
+    write_bytes(&stale_dir.join("old.tmp"), 256);
+
+    let cfg = AppConfig::default();
+    let safety = SafetyGuard::from_whitelist(&cfg.whitelist).expect("safety");
+    let runner = MockCommandRunner::new(vec![], |_, _| unreachable!());
+    let home = TempDir::new().expect("home");
+
+    // 1. Even with uid=None, `active_dir` must be skipped because its child is recent.
+    let ctx_non_root = CleanContext::new(&cfg, &safety, &runner, home.path().to_path_buf(), false);
+    let cleaner = TempCleaner::with_overrides(tmp_dir.path().to_path_buf(), None, Some(future_now));
+    let summary = cleaner.scan(&ctx_non_root).expect("scan temp");
+    assert_eq!(summary.items.len(), 1);
+    assert_eq!(summary.items[0].path.as_deref(), Some(stale_dir.as_path()));
+
+    // 2. When `ctx.is_root == true` (e.g., via `sudo`), UID filtering still applies so other users' files are untouched.
+    let ctx_root = CleanContext::new(&cfg, &safety, &runner, home.path().to_path_buf(), true);
+    let cleaner_other_uid = TempCleaner::with_overrides(
+        tmp_dir.path().to_path_buf(),
+        Some(u32::MAX - 1),
+        Some(future_now),
+    );
+    let summary_other = cleaner_other_uid
+        .scan(&ctx_root)
+        .expect("scan temp other uid");
+    assert!(
+        summary_other.items.is_empty(),
+        "must not clean files belonging to other UIDs even when running as root"
+    );
+}
+
+#[test]
+fn trash_cleaner_does_not_delete_recently_trashed_file_without_trashinfo() {
+    let home = TempDir::new().expect("temp home");
+    let files_dir = home.path().join(".local/share/Trash/files");
+    fs::create_dir_all(&files_dir).expect("files dir");
+
+    let orphan_file = files_dir.join("old-mtime-just-trashed.tar");
+    write_bytes(&orphan_file, 1024);
+
+    // Backdate mtime to 60 days ago, while ctime remains "now".
+    let now = SystemTime::now();
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(&orphan_file)
+        .expect("open orphan");
+    f.set_modified(now - Duration::from_secs(60 * 86_400))
+        .expect("backdate mtime");
+
+    let cfg = AppConfig::default();
+    let safety = SafetyGuard::from_whitelist(&cfg.whitelist).expect("safety");
+    let runner = MockCommandRunner::new(vec![], |_, _| unreachable!());
+    let ctx = CleanContext::new(&cfg, &safety, &runner, home.path().to_path_buf(), false);
+
+    // At `now`, ctime is 0 seconds old -> must NOT be deleted.
+    let scan_now = TrashCleaner::with_clock(now).scan(&ctx).expect("scan now");
+    assert!(scan_now.items.is_empty());
+
+    // At `now + 40 days`, both mtime and ctime exceed 30 days -> safe to expire.
+    let scan_later = TrashCleaner::with_clock(now + Duration::from_secs(40 * 86_400))
+        .scan(&ctx)
+        .expect("scan later");
+    assert_eq!(scan_later.items.len(), 1);
+}
+
+#[test]
 fn journal_parser_and_cleaner_work_with_mock_runner() {
     assert_eq!(
         parse_journal_disk_usage("Archived and active journals take up 256.0M in the file system."),

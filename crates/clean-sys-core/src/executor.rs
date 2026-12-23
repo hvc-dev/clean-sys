@@ -1,15 +1,37 @@
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::CleanError;
 
+/// Prefix marking per-command JSON result lines emitted by `clean-sys __exec-batch`.
+pub const BATCH_RESULT_PREFIX: &str = "CLEAN_SYS_BATCH_RESULT:";
+
 /// Captured result from executing a system command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandOutput {
     pub status_code: i32,
     pub stdout: String,
     pub stderr: String,
     pub success: bool,
+}
+
+/// A validated privileged command queued for batched root execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivilegedCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Structured result emitted per command by the privileged batch helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchCommandResult {
+    pub index: usize,
+    pub ok: bool,
+    pub output: Option<CommandOutput>,
+    pub error: Option<String>,
 }
 
 /// Abstraction over process execution so scanner and cleaner logic can be unit-tested safely.
@@ -34,13 +56,40 @@ pub trait CommandRunner: Send + Sync {
         }
     }
 
+    /// Execute multiple privileged commands, batching elevation into a single prompt when supported.
+    fn run_privileged_batch(
+        &self,
+        commands: &[PrivilegedCommand],
+        is_root: bool,
+    ) -> Vec<Result<CommandOutput, CleanError>> {
+        commands
+            .iter()
+            .map(|cmd| {
+                let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+                self.run_privileged(&cmd.program, &arg_refs, is_root)
+            })
+            .collect()
+    }
+
     /// Check whether `program` exists on `PATH`.
     fn command_exists(&self, program: &str) -> bool;
 }
 
 /// Production command runner backed by `std::process::Command`.
 #[derive(Debug, Default, Clone)]
-pub struct SystemCommandRunner;
+pub struct SystemCommandRunner {
+    batch_helper: Option<PathBuf>,
+}
+
+impl SystemCommandRunner {
+    /// Create a runner that batches privileged commands through `helper __exec-batch`
+    /// so PolicyKit only prompts once per cleanup run.
+    pub fn with_batch_helper(helper: PathBuf) -> Self {
+        Self {
+            batch_helper: Some(helper),
+        }
+    }
+}
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, CleanError> {
@@ -62,6 +111,108 @@ impl CommandRunner for SystemCommandRunner {
         })
     }
 
+    fn run_privileged_batch(
+        &self,
+        commands: &[PrivilegedCommand],
+        is_root: bool,
+    ) -> Vec<Result<CommandOutput, CleanError>> {
+        if commands.is_empty() {
+            return Vec::new();
+        }
+        if is_root || self.batch_helper.is_none() {
+            return commands
+                .iter()
+                .map(|cmd| {
+                    let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+                    self.run_privileged(&cmd.program, &arg_refs, is_root)
+                })
+                .collect();
+        }
+
+        let Some(helper) = &self.batch_helper else {
+            return Vec::new();
+        };
+        let helper_str = helper.to_string_lossy();
+
+        // Keep total argv payload safely under Linux ARG_MAX (typically 2 MiB).
+        const MAX_CHUNK_BYTES: usize = 512 * 1024;
+        let mut results: Vec<Result<CommandOutput, CleanError>> =
+            Vec::with_capacity(commands.len());
+        let mut start = 0usize;
+
+        while start < commands.len() {
+            let mut encoded_cmds = Vec::new();
+            let mut chunk_bytes = 0usize;
+            let mut end = start;
+
+            while end < commands.len() {
+                let encoded = match serde_json::to_string(&commands[end]) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        results.push(Err(CleanError::Command {
+                            program: "clean-sys".to_string(),
+                            message: format!("Failed to serialize command: {err}"),
+                        }));
+                        end += 1;
+                        start = end;
+                        continue;
+                    }
+                };
+                if !encoded_cmds.is_empty() && chunk_bytes + encoded.len() > MAX_CHUNK_BYTES {
+                    break;
+                }
+                chunk_bytes += encoded.len() + 6;
+                encoded_cmds.push(encoded);
+                end += 1;
+            }
+
+            if encoded_cmds.is_empty() {
+                continue;
+            }
+
+            let mut args = Vec::with_capacity(1 + encoded_cmds.len() * 2);
+            args.push("__exec-batch".to_string());
+            for encoded in encoded_cmds {
+                args.push("--cmd".to_string());
+                args.push(encoded);
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let chunk_len = end - start;
+
+            match self.run_privileged(helper_str.as_ref(), &arg_refs, false) {
+                Ok(output) => {
+                    let (chunk_results, parsed_any) = parse_batch_results(&output, chunk_len);
+                    results.extend(chunk_results);
+                    // If pkexec itself was dismissed/failed before starting helper, do not re-prompt remaining chunks.
+                    if !parsed_any && !output.success && end < commands.len() {
+                        let msg = format_command_failure_message(&output);
+                        for _ in end..commands.len() {
+                            results.push(Err(CleanError::Command {
+                                program: "pkexec".to_string(),
+                                message: msg.clone(),
+                            }));
+                        }
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for _ in start..commands.len() {
+                        results.push(Err(CleanError::Command {
+                            program: "pkexec".to_string(),
+                            message: msg.clone(),
+                        }));
+                    }
+                    break;
+                }
+            }
+
+            start = end;
+        }
+
+        results
+    }
+
     fn command_exists(&self, program: &str) -> bool {
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
@@ -72,6 +223,67 @@ impl CommandRunner for SystemCommandRunner {
             }
         }
         false
+    }
+}
+
+/// Parse structured per-command results from `clean-sys __exec-batch` stdout.
+/// Returns the ordered result vector (length `expected_count`) and whether any structured line was parsed.
+pub fn parse_batch_results(
+    output: &CommandOutput,
+    expected_count: usize,
+) -> (Vec<Result<CommandOutput, CleanError>>, bool) {
+    let mut parsed: Vec<Option<Result<CommandOutput, CleanError>>> =
+        (0..expected_count).map(|_| None).collect();
+    let mut parsed_any = false;
+
+    for line in output.stdout.lines() {
+        let Some(json_part) = line.strip_prefix(BATCH_RESULT_PREFIX) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<BatchCommandResult>(json_part) else {
+            continue;
+        };
+        if entry.index >= expected_count {
+            continue;
+        }
+        parsed_any = true;
+        let res = if let Some(cmd_out) = entry.output {
+            Ok(cmd_out)
+        } else {
+            Err(CleanError::Command {
+                program: "pkexec".to_string(),
+                message: entry
+                    .error
+                    .unwrap_or_else(|| "Batch command failed".to_string()),
+            })
+        };
+        parsed[entry.index] = Some(res);
+    }
+
+    let fallback_msg = format_command_failure_message(output);
+    let results = parsed
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or_else(|| {
+                Err(CleanError::Command {
+                    program: "pkexec".to_string(),
+                    message: fallback_msg.clone(),
+                })
+            })
+        })
+        .collect();
+
+    (results, parsed_any)
+}
+
+fn format_command_failure_message(output: &CommandOutput) -> String {
+    let stderr = output.stderr.trim();
+    if !stderr.is_empty() {
+        stderr.to_string()
+    } else if !output.success {
+        format!("exit code {}", output.status_code)
+    } else {
+        "Missing batch execution result".to_string()
     }
 }
 

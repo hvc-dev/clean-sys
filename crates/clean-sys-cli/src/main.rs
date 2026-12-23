@@ -34,5 +34,6 @@ fn main() -> Result<()> {
         Commands::Schedule { action } => commands::run_schedule(cli.config, action),
         Commands::History { limit, json } => commands::run_history(limit, json),
         Commands::Config { action } => commands::run_config(cli.config, action),
+        Commands::ExecBatch { cmds } => commands::run_exec_batch(cmds),
     }
 }
